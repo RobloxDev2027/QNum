@@ -3,11 +3,13 @@
 A lightweight, buffer-based large-number library for **Roblox and Luau**, designed for incremental games, simulators, upgrade economies and other systems that need values beyond the native floating-point range.
 
 ![Luau](https://img.shields.io/badge/Luau-strict-00A2FF)
-![Version](https://img.shields.io/badge/version-2.0.0--rc.1-orange)
+![Version](https://img.shields.io/badge/version-2.1.0--rc.1-orange)
 ![Representation](https://img.shields.io/badge/payload-16%20bytes-blue)
 ![Runtime](https://img.shields.io/badge/runtime-Roblox-red)
 
-> **Release status:** v2.0.0 release candidate. The library is under active development. Profile it in your own Roblox experience and validate saved data before migrating production systems.
+> **Release status:** v2.1.0-rc.1. The library is under active development. Profile it in your own Roblox experience and validate saved data before migrating production systems.
+
+[Release notes](CHANGELOG.md) · [Correctness and compatibility](QA_REPORT.md) · [Performance and memory](BENCHMARKS.md)
 
 ## Contents
 
@@ -17,6 +19,7 @@ A lightweight, buffer-based large-number library for **Roblox and Luau**, design
 - [Number representation](#number-representation)
 - [Formatting](#formatting)
 - [Arithmetic and buffer reuse](#arithmetic-and-buffer-reuse)
+- [Packed batches](#packed-batches)
 - [Simulator economics](#simulator-economics)
 - [Serialization and leaderboards](#serialization-and-leaderboards)
 - [API reference](#api-reference)
@@ -128,6 +131,7 @@ Auto switches between comma-separated numbers, standard suffixes and scientific 
 | 1,000,000,000 | `1B` |
 | 1,000,000,000,000 | `1T` |
 | 1.234e1000 | `1.23e1k` |
+| 1.23e1000000 | `1.23e1M` |
 | -1.234e1000 | `-1.23e1k` |
 
 Set Auto as the default for your project:
@@ -147,12 +151,12 @@ The library's initial default is `Scientific306`. `CommaSuffix` is an alias of `
 | Scientific3 | 1 | Scientific from exponent 3 |
 | Scientific36 | 2 | Scientific from exponent 36 |
 | Scientific306 | 3 | Scientific from exponent 306 |
-| Scientific3006 | 4 | Scientific from exponent 3006 |
+| Scientific3006 | 4 | Scientific by exponent 3006, with safety fallback at 3003 |
 | Engineer | 5 | Always engineering notation |
 | Engineer3 | 6 | Engineering from exponent 3 |
 | Engineer36 | 7 | Engineering from exponent 36 |
 | Engineer306 | 8 | Engineering from exponent 306 |
-| Engineer3006 | 9 | Engineering from exponent 3006 |
+| Engineer3006 | 9 | Engineering by exponent 3006, with safety fallback at 3003 |
 | Alphabet | 10 | Alphabetic suffixes |
 | Standard | 11 | Standard short suffixes |
 | Compact | 12 | Standard compact suffixes |
@@ -214,6 +218,40 @@ For a snapshot of a mutable value, call `Q.clone(value)`. Assigning a buffer to 
 
 Use `Q.eq`, `Q.lt` and the other comparison functions to compare numerical values. Ordinary Lua buffer equality compares identity.
 
+The following functions take a 16-byte destination as their first argument and return that same buffer. For arithmetic, the destination may alias either operand. For parsing, validation finishes before the destination changes.
+
+| Destination API | Remaining arguments |
+| --- | --- |
+| `fromNumberTo`, `fromStringTo` | Native number or input string, respectively |
+| `newTo`, `new10To` | Mantissa and binary or decimal exponent |
+| `cloneTo`, `normalizeTo` | Source value |
+| `geosumTo` | Base, ratio, start, exclusive end |
+| `bulkCostTo` | Base, ratio, start, count |
+
+## Packed batches
+
+Each row contains the same 16 bytes as a scalar. Use contiguous storage for an inventory or upgrade table when all rows share an operation.
+
+```luau
+local Q = require(game.ReplicatedStorage.QuickNum)
+local prices = buffer.create(32)
+local rewards = buffer.create(32)
+local scratch = buffer.create(16)
+
+for i = 0, 1 do
+    buffer.copy(prices, i * 16, Q.fromNumberTo(scratch, 100 * (i + 1)))
+    buffer.copy(rewards, i * 16, Q.fromNumberTo(scratch, 25))
+end
+
+Q.addBatch(prices, prices, rewards)
+print(Q.toNumber(Q.sumBatch(prices))) -- 350
+```
+
+- `addBatch`, `subBatch`, `mulBatch` and `divBatch` take `(out, left, right)`. The three buffers must have equal lengths divisible by 16. The output may alias either input.
+- `compareBatch(out, left, right)` requires one signed byte per row in the output. Read it with `buffer.readi8`. Values are −1, 0, 1 and 2 for less, equal, greater and unordered.
+- `sumBatch`, `productBatch`, `minBatch` and `maxBatch` take one packed buffer and return one new scalar buffer. Empty inputs yield 0, 1, positive infinity and negative infinity respectively. NaN propagates. Operations follow row order.
+- Use canonical records. Arithmetic checks buffer lengths and assumes valid components. Validate external values with `Q.fromBuffer` or `Q.decode` before packing. A single packed row has the same length as a scalar.
+
 ## Simulator economics
 
 QNum includes helpers for exponential upgrade prices, geometric series, growth rates and purchasing multiple upgrades.
@@ -243,7 +281,7 @@ Expected output:
 0
 ```
 
-`geosum(base, ratio, start, last)` uses the half-open interval [start, last). `geosumR` returns a continuous exclusive end index. `bulkCost` accepts a purchase count. `buyMax` returns an integer count for an increasing or constant positive price curve. Its result is based on the library's rounded arithmetic; validate game-specific affordability boundaries.
+`geosum(base, ratio, start, last)` uses the half-open interval [start, last). `geosumR` returns a continuous exclusive end index. `bulkCost` accepts a purchase count. `buyMax` returns an integer count for an increasing or constant positive price curve. The search estimates a count, checks neighboring prices and falls back to binary search when necessary. Affordability follows the rounded `bulkCost` result. At high magnitudes multiple prices can round to one value.
 
 ## Serialization and leaderboards
 
@@ -257,7 +295,7 @@ local restored = Q.decode(saved)
 print(Q.eq(balance, restored))
 ```
 
-The general encoding is 22-character unpadded Base64 over the 16-byte buffer. Zero and one use the compact strings `"0"` and `"1"`. The decoder also accepts the padded variant. Normalized finite values retain their stored components during serialization.
+The general encoding is 22-character unpadded Base64 over the 16-byte buffer. Zero and one use the compact strings `"0"` and `"1"`. The decoder also accepts the padded variant. Normalized finite values retain their stored components during serialization. Invalid padding and malformed component pairs raise errors. Use `pcall` when loading untrusted records. Back up any hand-crafted records that previously relied on automatic repair.
 
 For player saves, store the encoded string in a regular DataStore. Keep backups and validate compatibility with existing saved values before migrating.
 
@@ -346,14 +384,14 @@ The following operations provide matching `eq` (in-place) and `To` (destination)
 
 For hot loops, favor the in-place and destination-buffer variants when mutation is appropriate. Reuse buffers, avoid unnecessary conversions and format for the UI only when a displayed value changes.
 
-The module enables `--!strict`, `--!optimize 2` and `--!native`. Actual performance depends on the Roblox runtime, hardware, input distribution and garbage collection. The v2 release candidate improves correctness and functionality; universal speed improvements over the original QuickNum have not been established.
+The module enables `--!strict`, `--!optimize 2` and `--!native`. Actual performance depends on the Roblox runtime, hardware, input distribution and garbage collection. See [paired CLI results](BENCHMARKS.md) for workload-specific latency, including slower cases. See [QA](QA_REPORT.md) for reproducible commands and scope.
 
 Additional considerations:
 
-- Arithmetic is approximate and uses fixed-width floating-point components.
+- Arithmetic is approximate and uses fixed-width floating-point components. QNum canonicalizes either sign of zero to positive zero, including zero divisors.
 - Extremely large exponents can lose precision, including low-order displayed digits.
 - NaN, infinity and invalid domains require application-level handling where appropriate.
-- Modulo can reject exponent gaps above 65,536.
+- Modulo supports gaps beyond 65,536. Very large gaps require more work than ordinary remainders.
 - Format output is not intended to round-trip every display notation through the parser.
 - For exact persistence, use the complete encoding rather than leaderboard scores or display strings.
 

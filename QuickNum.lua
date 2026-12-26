@@ -1,7 +1,7 @@
 --!strict
 --!optimize 2
 --!native
--- QuickNum by @Valkzius | QNum 2.1.0-rc.1
+-- QuickNum by @Valkzius | QNum 2.1.0-rc.2
 export type Value = number | buffer
 local Q = {}
 local inf,nan,L = math.huge,0/0,math.log10(2)
@@ -1132,7 +1132,7 @@ local function alpha(i:number):string
 	return s
 end
 Q.SuffixTypes = {Scientific=0,Scientific3=1,Scientific36=2,Scientific306=3,Scientific3006=4,Engineer=5,Engineer3=6,Engineer36=7,Engineer306=8,Engineer3006=9,Alphabet=10,Standard=11,Compact=12,ShortScale=13,LongScale=14,Comma=15,Logarithmic=16,Raw=17,BinaryScientific=18,Auto=19,CommaSuffix=19}
-Q.DefaultSuffixType = 3
+Q.DefaultSuffixType = 19
 local units = {k=3,K=3,M=6,B=9,T=12,Qd=15,Qt=18,Sx=21,Sp=24,Oc=27,No=30}
 local function parse(s:string):(number,number)
 	assert(#s<=4096,"Input too long")
@@ -1235,6 +1235,14 @@ local function render(v:number,places:number,trim:boolean):string
 	end
 	return s
 end
+local function truncateDisplay(v:number,places:number):number
+	if places>=0 and v%1==0 then return v end
+	local factor = 10^places
+	local scaled = v*factor
+	local nearest = math.round(scaled)
+	if math.abs(scaled-nearest)<=math.abs(scaled)*2^-50 then scaled=nearest end
+	return math.floor(scaled)/factor
+end
 local function exponentText(k:number,compact:boolean,auto:boolean):string
 	local n = math.abs(k)
 	if n<1000 then return tostring(k) end
@@ -1247,11 +1255,11 @@ local function exponentText(k:number,compact:boolean,auto:boolean):string
 		i+=1
 		scale*=1000
 	end
-	local v = math.min(999.999,math.round(n/scale*1000)/1000)
+	local v = math.min(999.999,truncateDisplay(n/scale,3))
 	local text = string.format("%.3f",v):gsub("0+$",""):gsub("%.$","")
 	return sign..text..(if auto and i<=10 then suffixes[1][1][i] else suffixes[2][1][i])
 end
-local function formatValue(x:Value,kind:number?,options:Options?,legacy:boolean):string
+local function formatValue(x:Value,kind:number?,options:Options?):string
 	local f = kind or Q.DefaultSuffixType
 	assert(f%1==0 and f>=0 and f<=19,"Invalid suffix type")
 	local a,b = read(x)
@@ -1288,15 +1296,21 @@ local function formatValue(x:Value,kind:number?,options:Options?,legacy:boolean)
 	local step = if f==14 and e>=6 then 6 else 3
 	local k = if sci then (if engineer then e-e%3 else e) elseif grouped or f==15 or e<3 then 0 else e-e%step
 	local value = m*10^(e-k)
-	if grouped then value=math.abs(native(a,b)) end
-	local places = if options and options.decimals then options.decimals elseif auto then 2 elseif k==0 and not sci then 2 elseif sci and not engineer then (if math.abs(e)>=1000 then 2 else 3) else 3-(e-k)
+	if not sci and b>=-1021 and b<=1024 and k<=308 then
+		local n = math.abs(native(a,b))
+		if n<inf then value=n/10^k end
+	end
+	local places = if options and options.decimals then options.decimals else 2
 	if options and options.significant then places=options.significant-1-(e-k) end
 	places=math.clamp(math.floor(places),-20,15)
-	if (options and options.truncate) or places<0 then
+	local truncate = not options or options.truncate~=false
+	if truncate then
+		value=truncateDisplay(value,places)
+	elseif places<0 then
 		local factor = 10^places
-		value=(if options and options.truncate then math.floor(value*factor) else math.round(value*factor))/factor
+		value=math.round(value*factor)/factor
 	end
-	local trim = if options and options.trim~=nil then options.trim else auto
+	local trim = not options or options.trim~=false
 	local text = render(value,places,trim)
 	if grouped then
 		local rounded = tonumber(text)::number
@@ -1315,22 +1329,9 @@ local function formatValue(x:Value,kind:number?,options:Options?,legacy:boolean)
 		text=render(1,places,trim)
 	end
 	if sci then
-		if not legacy then
-			local compact = f~=15
-			if options and options.abbreviate~=nil then compact=options.abbreviate end
-			if not auto and math.abs(k)>=1000 and not engineer and not (options and (options.decimals or options.significant)) and places~=2 then
-				places=2
-				text=render(1,places,trim)
-			end
-			return sign..text..((options and options.separator) or "e")..exponentText(k,compact,auto)
-		end
-		local exptext = tostring(k)
-		if math.abs(k)>=1e36 then return sign.."E"..(if k<0 then "-" else "+")..string.format("%.3e",math.abs(k)) end
-		if math.abs(k)>=1e5 and (not options or options.abbreviate~=false) then
-			local i = math.min(11,math.floor(math.log10(math.abs(k))/3))
-			exptext=string.format("%.3f",k/10^(3*i))..suffixes[2][1][i]
-		elseif math.abs(k)>=1000 and math.abs(k)<1e15 then exptext=(if k<0 then "-" else "")..group(tostring(math.abs(k))) end
-		return sign..text..((options and options.separator) or "e")..exptext
+		local compact = f~=15
+		if options and options.abbreviate~=nil then compact=options.abbreviate end
+		return sign..text..((options and options.separator) or "e")..exponentText(k,compact,auto)
 	end
 	if f==15 then return sign..group(text) end
 	if k==0 then return sign..text end
@@ -1339,18 +1340,10 @@ local function formatValue(x:Value,kind:number?,options:Options?,legacy:boolean)
 	return sign..text..suffix(k/3)
 end
 function Q.format(x:Value,kind:number?,options:Options?):string
-	return formatValue(x,kind,options,false)
+	return formatValue(x,kind,options)
 end
 function Q.tostring(x:Value,kind:number?):string
-	local f = kind or Q.DefaultSuffixType
-	if f>=1 and f<=15 and f~=5 and f%1==0 then
-		local a,b = read(x)
-		if b>=-6 and b<=10 then
-			local v = math.ldexp(a,b)
-			if math.abs(v)>=0.01 and math.abs(v)<999.995 then return string.format("%.2f",v) end
-		end
-	end
-	return formatValue(x,kind,nil,true)
+	return formatValue(x,kind,nil)
 end
 local function log1p(x:number):number
 	local u = 1+x
